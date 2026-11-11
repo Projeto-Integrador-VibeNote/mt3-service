@@ -121,7 +121,16 @@ def processar_mt3(conexao: "redis.Redis", job_id: str, audio_bucket: str, audio_
 def main() -> None:
     import json
 
-    conexao = redis.from_url(REDIS_URL, decode_responses=True)
+    # socket_timeout > timeout do BLPOP: se o socket morrer em silencio (Docker
+    # Desktop derruba conexoes ociosas), o redis-py levanta TimeoutError em vez
+    # de esperar para sempre, e o loop abaixo reconecta.
+    conexao = redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_timeout=TIMEOUT_BLPOP_SEGUNDOS + 10,
+        socket_connect_timeout=10,
+        health_check_interval=30,
+    )
     logger.info(f"Aguardando jobs em '{FILA_JOBS_MT3}'...")
 
     while True:
