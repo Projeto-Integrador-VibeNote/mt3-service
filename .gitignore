@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+# Segredos (token do Modal, senha do MinIO) -- o .env.example e versionado
+.env
+# Audios/MIDIs de teste
+*.wav
+*.mp3
+*.flac
+*.mid

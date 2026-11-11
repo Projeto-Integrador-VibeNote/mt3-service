@@ -1,0 +1,8 @@
+# Worker do MT3: so fala com Redis, MinIO e Modal -- nao roda o modelo, entao
+# nao tem torch/CUDA (a imagem fica pequena, ~200 MB).
+modal==1.5.5
+redis
+minio
+python-dotenv
+# duracao do audio antes de acordar a GPU (libsndfile le mp3 e wav)
+soundfile
