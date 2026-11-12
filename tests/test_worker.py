@@ -15,8 +15,8 @@ class RedisFalso:
     def __init__(self):
         self.contagens = {}
 
-    def incr(self, chave):
-        self.contagens[chave] = self.contagens.get(chave, 0) + 1
+    def incrby(self, chave, quantidade=1):
+        self.contagens[chave] = self.contagens.get(chave, 0) + quantidade
         return self.contagens[chave]
 
     def expire(self, *_):
@@ -33,7 +33,7 @@ def _baixar_falso(_bucket, _key, destino):
 @pytest.fixture
 def ambiente(monkeypatch, tmp_path):
     """Troca rede/Modal por fakes e devolve os registros do que foi chamado."""
-    reg = {"modal": 0, "concluidos": [], "falhas": [], "enviados": []}
+    reg = {"modal": 0, "concluidos": [], "falhas": [], "enviados": [], "removidos": []}
 
     monkeypatch.setattr(worker, "DIR_TRABALHO", str(tmp_path))
     monkeypatch.setattr(worker, "baixar_objeto", _baixar_falso)
@@ -45,6 +45,7 @@ def ambiente(monkeypatch, tmp_path):
 
     monkeypatch.setattr(worker, "transcrever_via_modal", modal)
     monkeypatch.setattr(worker, "enviar_objeto", lambda bucket, key, caminho: reg["enviados"].append((bucket, key)))
+    monkeypatch.setattr(worker, "remover_prefixo", lambda bucket, prefixo: reg["removidos"].append(prefixo))
     monkeypatch.setattr(worker, "publicar_concluido", lambda job_id, **kw: reg["concluidos"].append((job_id, kw)))
     monkeypatch.setattr(worker, "publicar_falha", lambda job_id, erro: reg["falhas"].append((job_id, erro)))
     monkeypatch.setattr(worker, "MT3_MAX_DURACAO_SEGUNDOS", 360)
@@ -53,7 +54,7 @@ def ambiente(monkeypatch, tmp_path):
 
 
 def test_job_ok_sobe_o_midi_e_publica_concluido(ambiente):
-    worker.processar_mt3(RedisFalso(), "job1", "bucket", "job1/original.mp3")
+    worker.processar_mt3(RedisFalso(), "job1", [("multi", "bucket", "job1/original.mp3")])
 
     assert ambiente["modal"] == 1
     assert ambiente["enviados"] == [(worker.MINIO_BUCKET, "job1/midi/multi.mid")]
@@ -67,7 +68,7 @@ def test_audio_longo_e_recusado_antes_de_chamar_o_modal(ambiente, monkeypatch):
     monkeypatch.setattr(worker, "duracao_segundos", lambda _: 361.0)
 
     with pytest.raises(worker.LimiteExcedido):
-        worker.processar_mt3(RedisFalso(), "job2", "bucket", "job2/original.wav")
+        worker.processar_mt3(RedisFalso(), "job2", [("multi", "bucket", "job2/original.wav")])
 
     assert ambiente["modal"] == 0, "nao pode gastar o Modal com audio acima do limite"
     assert ambiente["falhas"] and "excede" in ambiente["falhas"][0][1]
@@ -75,11 +76,11 @@ def test_audio_longo_e_recusado_antes_de_chamar_o_modal(ambiente, monkeypatch):
 
 def test_teto_diario_recusa_antes_de_chamar_o_modal(ambiente):
     redis = RedisFalso()
-    worker.processar_mt3(redis, "a", "b", "a/original.wav")
-    worker.processar_mt3(redis, "b", "b", "b/original.wav")
+    worker.processar_mt3(redis, "a", [("multi", "b", "a/original.wav")])
+    worker.processar_mt3(redis, "b", [("multi", "b", "b/original.wav")])
 
     with pytest.raises(worker.LimiteExcedido):
-        worker.processar_mt3(redis, "c", "b", "c/original.wav")
+        worker.processar_mt3(redis, "c", [("multi", "b", "c/original.wav")])
 
     assert ambiente["modal"] == 2
     assert "limite diario" in ambiente["falhas"][0][1]
@@ -92,7 +93,7 @@ def test_erro_do_modal_vira_evento_de_falha(ambiente, monkeypatch):
     monkeypatch.setattr(worker, "transcrever_via_modal", quebra)
 
     with pytest.raises(RuntimeError):
-        worker.processar_mt3(RedisFalso(), "job4", "bucket", "job4/original.wav")
+        worker.processar_mt3(RedisFalso(), "job4", [("multi", "bucket", "job4/original.wav")])
 
     assert ambiente["falhas"] == [("job4", "modal fora do ar")]
     assert ambiente["concluidos"] == []
@@ -103,6 +104,53 @@ def test_teto_diario_zero_desliga_a_guarda(ambiente, monkeypatch):
     redis = RedisFalso()
 
     for i in range(5):
-        worker.processar_mt3(redis, f"j{i}", "b", f"j{i}/original.wav")
+        worker.processar_mt3(redis, f"j{i}", [("multi", "b", f"j{i}/original.wav")])
 
     assert ambiente["modal"] == 5
+
+
+def test_entradas_do_job_mistura_inteira_e_stems():
+    mistura, separado = worker.entradas_do_job({"job_id": "x", "audio_bucket": "b", "audio_key": "x/original.mp3"})
+    assert mistura == [("multi", "b", "x/original.mp3")] and separado is False
+
+    stems, separado = worker.entradas_do_job(
+        {"job_id": "x", "preset": "voz_piano", "stems": {"Vocals": {"bucket": "b", "key": "x/stems/v.wav"}, "Piano": {"bucket": "b", "key": "x/stems/p.wav"}}}
+    )
+    assert stems == [("Vocals", "b", "x/stems/v.wav"), ("Piano", "b", "x/stems/p.wav")] and separado is True
+
+
+def test_stems_viram_um_midi_por_stem_e_os_stems_sao_removidos(ambiente):
+    entradas = [("Vocals", "b", "j/stems/vocals.wav"), ("Piano", "b", "j/stems/piano.wav")]
+    worker.processar_mt3(RedisFalso(), "j", entradas, veio_da_separacao=True)
+
+    assert ambiente["modal"] == 2, "uma chamada ao Modal por stem"
+    ((_, kw),) = ambiente["concluidos"]
+    assert [(m["stem"], m["key"]) for m in kw["midis"]] == [("Vocals", "j/midi/vocals.mid"), ("Piano", "j/midi/piano.mid")]
+    assert ambiente["removidos"] == ["j/stems/"]
+
+
+def test_mistura_inteira_nao_remove_nada_do_minio(ambiente):
+    worker.processar_mt3(RedisFalso(), "j", [("multi", "b", "j/original.mp3")])
+
+    assert ambiente["removidos"] == []
+
+
+def test_stem_acima_do_limite_derruba_o_job_antes_de_qualquer_chamada(ambiente, monkeypatch):
+    duracoes = iter([30.0, 400.0])
+    monkeypatch.setattr(worker, "duracao_segundos", lambda _: next(duracoes))
+    entradas = [("Vocals", "b", "j/stems/v.wav"), ("Piano", "b", "j/stems/p.wav")]
+
+    with pytest.raises(worker.LimiteExcedido):
+        worker.processar_mt3(RedisFalso(), "j", entradas, veio_da_separacao=True)
+
+    assert ambiente["modal"] == 0
+    assert ambiente["removidos"] == [], "em falha os stems ficam, para nao perder o trabalho da separacao"
+
+
+def test_teto_diario_conta_um_por_stem(ambiente):
+    entradas = [("Vocals", "b", "j/stems/v.wav"), ("Piano", "b", "j/stems/p.wav"), ("Guitar", "b", "j/stems/g.wav")]
+
+    with pytest.raises(worker.LimiteExcedido):  # teto do fixture = 2, o job pede 3
+        worker.processar_mt3(RedisFalso(), "j", entradas, veio_da_separacao=True)
+
+    assert ambiente["modal"] == 0

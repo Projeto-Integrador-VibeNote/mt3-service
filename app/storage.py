@@ -19,5 +19,11 @@ def baixar_objeto(bucket: str, key: str, destino_local: str) -> str:
     return destino_local
 
 
+def remover_prefixo(bucket: str, prefixo: str) -> None:
+    """Remove todos os objetos sob um prefixo (ex: '{job_id}/stems/')."""
+    for objeto in _client.list_objects(bucket, prefix=prefixo, recursive=True):
+        _client.remove_object(bucket, objeto.object_name)
+
+
 def enviar_objeto(bucket: str, key: str, caminho_local: str, content_type: str = "audio/midi") -> None:
     _client.fput_object(bucket, key, caminho_local, content_type=content_type)

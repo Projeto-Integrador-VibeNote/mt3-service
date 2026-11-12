@@ -2,16 +2,19 @@
 Worker do MT3 (YourMT3+ no Modal). Consome a fila de jobs (lista Redis, JSON)
 publicada pelo Go -- mesmo padrao do transcription-service/app/worker.py.
 
-Formato de cada job (RPUSH pelo Go em FILA_JOBS_MT3):
-{
-  "job_id": "uuid",
-  "audio_bucket": "notefy-audio",
-  "audio_key": "uuid/original.mp3"
-}
+Dois formatos de job (RPUSH pelo Go em FILA_JOBS_MT3):
 
-Diferente do fluxo padrao, o job MT3 NAO passa pelo separator: o YourMT3+ e
-multi-instrumento e transcreve a mistura inteira, entao recebe o audio
-original e devolve UM MIDI com todos os instrumentos (stem "multi").
+1) Mistura inteira (usuario NAO pediu para separar) -- vem do upload:
+{ "job_id": "uuid", "audio_bucket": "notefy-audio", "audio_key": "uuid/original.mp3" }
+   O YourMT3+ e multi-instrumento, entao transcreve o audio original e devolve
+   UM MIDI com todos os instrumentos (stem "multi").
+
+2) Stems separados (usuario pediu para separar e escolheu o preset) -- vem do
+   orquestrador depois do separator, igual ao job do transcriber padrao:
+{ "job_id": "uuid", "preset": "voz_piano",
+  "stems": {"Vocals": {"bucket": "...", "key": "..."}, "Piano": {...}} }
+   Cada stem e transcrito separadamente (uma chamada ao Modal por stem) e vira
+   um MIDI proprio, sem somar -- como no fluxo padrao.
 """
 import logging
 import os
@@ -31,7 +34,7 @@ from app.config import (
 )
 from app.events import publicar_concluido, publicar_falha
 from app.modal_client import transcrever_via_modal
-from app.storage import baixar_objeto, enviar_objeto
+from app.storage import baixar_objeto, enviar_objeto, remover_prefixo
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,12 +62,14 @@ def duracao_segundos(caminho: str) -> float | None:
         return None
 
 
-def reservar_vaga_do_dia(conexao: "redis.Redis") -> None:
-    """Conta o job no teto diario. Levanta LimiteExcedido se passou do teto."""
+def reservar_vagas_do_dia(conexao: "redis.Redis", quantidade: int = 1) -> None:
+    """Conta `quantidade` chamadas ao Modal no teto diario. Levanta
+    LimiteExcedido se passou do teto (as vagas ja contadas nao sao devolvidas:
+    e um teto de seguranca, nao uma cota exata)."""
     if MT3_MAX_JOBS_POR_DIA <= 0:
         return
     chave = f"mt3:jobs:{datetime.now(timezone.utc):%Y-%m-%d}"
-    total = conexao.incr(chave)
+    total = conexao.incrby(chave, quantidade)
     conexao.expire(chave, 3 * 24 * 3600)
     if total > MT3_MAX_JOBS_POR_DIA:
         raise LimiteExcedido(
@@ -72,43 +77,66 @@ def reservar_vaga_do_dia(conexao: "redis.Redis") -> None:
         )
 
 
-def processar_mt3(conexao: "redis.Redis", job_id: str, audio_bucket: str, audio_key: str) -> None:
+def entradas_do_job(job: dict) -> tuple[list[tuple[str, str, str]], bool]:
+    """
+    Devolve ([(nome_do_stem, bucket, key), ...], veio_da_separacao).
+
+    Dois formatos de job (ver o docstring do modulo):
+      - mistura inteira: {"audio_bucket", "audio_key"} -> uma entrada "multi";
+      - stems da separacao: {"stems": {"Piano": {"bucket", "key"}, ...}} -> uma
+        entrada por stem, no vocabulario do separator.
+    """
+    if job.get("stems"):
+        return [(nome, ref["bucket"], ref["key"]) for nome, ref in job["stems"].items()], True
+    return [(STEM_MT3, job["audio_bucket"], job["audio_key"])], False
+
+
+def processar_mt3(conexao: "redis.Redis", job_id: str, entradas: list, veio_da_separacao: bool = False) -> None:
+    """Transcreve cada entrada no Modal (uma chamada por stem) e publica o
+    resultado: um MIDI por entrada, em {job_id}/midi/{stem}.mid."""
     dir_job = os.path.join(DIR_TRABALHO, job_id)
     try:
-        extensao = os.path.splitext(audio_key)[1] or ".wav"
-        caminho_audio = baixar_objeto(audio_bucket, audio_key, os.path.join(dir_job, f"entrada{extensao}"))
+        # 1. Baixa tudo e aplica as guardas ANTES de acordar o Modal: so o que
+        # passa daqui gasta credito, e um stem acima do limite derruba o job
+        # inteiro sem ter transcrito os outros.
+        locais = []
+        for nome, bucket, key in entradas:
+            extensao = os.path.splitext(key)[1] or ".wav"
+            caminho = baixar_objeto(bucket, key, os.path.join(dir_job, f"{nome.lower()}{extensao}"))
+            duracao = duracao_segundos(caminho)
+            if duracao is not None and duracao > MT3_MAX_DURACAO_SEGUNDOS:
+                raise LimiteExcedido(
+                    f"audio de {duracao:.0f}s excede o limite de {MT3_MAX_DURACAO_SEGUNDOS}s do modelo MT3 (beta)"
+                )
+            locais.append((nome, caminho))
+        reservar_vagas_do_dia(conexao, len(locais))
 
-        # Guardas ANTES de acordar a GPU: so o que passa daqui gasta credito.
-        duracao = duracao_segundos(caminho_audio)
-        if duracao is not None and duracao > MT3_MAX_DURACAO_SEGUNDOS:
-            raise LimiteExcedido(
-                f"audio de {duracao:.0f}s excede o limite de {MT3_MAX_DURACAO_SEGUNDOS}s do modelo MT3 (beta)"
+        # 2. Uma chamada ao Modal por entrada, sequencial (max_containers=1).
+        midis = []
+        for nome, caminho in locais:
+            resultado = transcrever_via_modal(caminho)
+            logger.info(
+                f"[{job_id}] Modal ({nome}): audio={resultado.get('duracao_audio_s')}s "
+                f"total={resultado.get('tempo_total_s')}s etapas={resultado.get('tempos_s')} "
+                f"hardware={resultado.get('hardware')} precisao={resultado.get('precisao')}"
             )
-        reservar_vaga_do_dia(conexao)
 
-        resultado = transcrever_via_modal(caminho_audio)
-        logger.info(
-            f"[{job_id}] Modal: audio={resultado.get('duracao_audio_s')}s "
-            f"total={resultado.get('tempo_total_s')}s etapas={resultado.get('tempos_s')} "
-            f"hardware={resultado.get('hardware')} precisao={resultado.get('precisao')}"
-        )
-
-        caminho_midi = os.path.join(dir_job, "saida.mid")
-        with open(caminho_midi, "wb") as f:
-            f.write(resultado["midi"])
-
-        midi_key = f"{job_id}/midi/{STEM_MT3}.mid"
-        enviar_objeto(MINIO_BUCKET, midi_key, caminho_midi)
+            caminho_midi = os.path.join(dir_job, f"{nome.lower()}.mid")
+            with open(caminho_midi, "wb") as f:
+                f.write(resultado["midi"])
+            midi_key = f"{job_id}/midi/{nome.lower()}.mid"
+            enviar_objeto(MINIO_BUCKET, midi_key, caminho_midi)
+            midis.append({"stem": nome, "bucket": MINIO_BUCKET, "key": midi_key})
 
         # O MT3 nao calcula BPM/tonalidade nem passa pelo filtro de validacao
         # do transcriber padrao: os dois campos vao vazios (sao opcionais no Go).
-        publicar_concluido(
-            job_id,
-            midis=[{"stem": STEM_MT3, "bucket": MINIO_BUCKET, "key": midi_key}],
-            metadados_musicais={},
-            resumo_validacao={},
-        )
-        logger.info(f"[{job_id}] Transcrição MT3 concluída — {midi_key}")
+        publicar_concluido(job_id, midis=midis, metadados_musicais={}, resumo_validacao={})
+        logger.info(f"[{job_id}] Transcrição MT3 concluída — " + ", ".join(m["key"] for m in midis))
+
+        # 3. Os stems intermediarios so saem depois do MIDI e do evento
+        # estarem publicados (mesma regra do transcriber padrao).
+        if veio_da_separacao:
+            remover_prefixo(MINIO_BUCKET, f"{job_id}/stems/")
 
     except Exception as exc:
         logger.exception(f"[{job_id}] Falha na transcrição MT3")
@@ -148,13 +176,14 @@ def main() -> None:
         _, mensagem_bruta = resultado
         try:
             job = json.loads(mensagem_bruta)
-            job_id, bucket, key = job["job_id"], job["audio_bucket"], job["audio_key"]
+            job_id = job["job_id"]
+            entradas, veio_da_separacao = entradas_do_job(job)
         except (json.JSONDecodeError, KeyError, TypeError):
             logger.error(f"Mensagem inválida na fila, ignorando: {mensagem_bruta}")
             continue
 
         try:
-            processar_mt3(conexao, job_id, bucket, key)
+            processar_mt3(conexao, job_id, entradas, veio_da_separacao)
         except Exception:
             # processar_mt3 ja publicou o evento de falha; aqui so evitamos
             # que o worker morra e pare de consumir a fila.
