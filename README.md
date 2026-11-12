@@ -11,21 +11,25 @@ front ──modelo=mt3──▶ core-api ──▶ fila:mt3:jobs ──▶ mt3-s
                           └── fila:transcricao:eventos ◀──────┘   (MIDI vai para o MinIO: {job_id}/midi/multi.mid)
 ```
 
-Diferenças para o fluxo padrão:
+O usuário escolhe, no front, entre dois modos do MT3:
 
-| | padrão | MT3 (beta) |
+| | MT3 direto (padrão) | MT3 com separação (*Separar as faixas antes*) |
 |---|---|---|
-| separação de stems | sim (separator) | **não** — recebe o áudio original |
-| saída | 1 MIDI por stem | **1 MIDI** com todos os instrumentos (stem `multi`) |
-| preset / instrumento | escolhido pelo usuário | ignorado (job gravado com preset `multi`) |
-| BPM / tonalidade / validação | sim | não (campos vazios) |
+| separação de stems | **não** — recebe o áudio original | sim, no separator, como no modelo Padrão |
+| escolha do instrumento | não se aplica (preset `multi`) | sim: o preset diz quais faixas separar |
+| chamadas ao Modal | 1 | 1 **por stem** (`voz_piano` = 2) |
+| saída | 1 MIDI com todos os instrumentos (stem `multi`) | 1 MIDI por stem, sem somar (igual ao fluxo padrão) |
+
+No modo com separação o `core-api` publica o job de separação normalmente e o orquestrador, ao receber os
+stems, manda-os para `fila:mt3:jobs` (em vez de `fila:transcricao:jobs`). Em ambos os modos o BPM e a
+tonalidade não são calculados (campos vazios) e não há o filtro de validação do transcriber padrão.
 
 ## Pastas
 
 - `modal_app/yourmt3_modal.py` — o app do Modal (imagem, modelo, classe `YourMT3`). Código-fonte e
   checkpoint (`YPTF.MoE+Multi (noPS)`, 561 MB) vêm do bucket S3 público do projeto
   ([mimbres/YourMT3](https://github.com/mimbres/YourMT3)) **durante o build da imagem**.
-- `app/` — o worker Docker: consome `fila:mt3:jobs`, baixa o áudio do MinIO, chama o Modal, sobe o MIDI
+- `app/` — o worker Docker: consome `fila:mt3:jobs`, baixa o áudio (ou os stems) do MinIO, chama o Modal, sobe o MIDI
   e publica `transcricao.concluida` / `transcricao.falhou` (mesmos eventos do transcriber padrão).
 - `tests/` — testes do worker com fakes (`python -m pytest tests`).
 
@@ -57,7 +61,7 @@ Proteções já ligadas (todas ajustáveis):
 - **sem endpoint web**: só quem tem o token do Modal chama o app. Ninguém de fora gasta o crédito.
 - `max_containers=1`, `retries=0`, `timeout` (900 s CPU / 600 s GPU) = teto de gasto por job.
 - **duração máxima** do áudio: 360 s, checada no worker (antes de chamar o Modal) e de novo no Modal.
-- **teto de jobs por dia** (`MT3_MAX_JOBS_POR_DIA`, padrão 40; `0` desliga).
+- **teto de chamadas ao Modal por dia** (`MT3_MAX_JOBS_POR_DIA`, padrão 40; `0` desliga). Conta uma por stem.
 
 > Veja o gasto real em modal.com → *Usage / Billing*; defina também um **limite de gasto** lá.
 
