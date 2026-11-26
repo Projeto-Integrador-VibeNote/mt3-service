@@ -62,6 +62,20 @@ def duracao_segundos(caminho: str) -> float | None:
         return None
 
 
+def metadados_musicais(job_id: str, locais: list) -> dict:
+    """BPM e tom estimados de um stem (a voz, se houver, como no transcriber
+    padrao). E informativo: se falhar, o job segue sem os metadados."""
+    nome, caminho = next((item for item in locais if item[0] == "Vocals"), locais[0])
+    try:
+        # import tardio: o librosa e pesado e so e preciso aqui
+        from app.features import estimar_metadados
+
+        return estimar_metadados(caminho)
+    except Exception:
+        logger.exception(f"[{job_id}] Nao foi possivel estimar BPM/tonalidade ({nome})")
+        return {}
+
+
 def reservar_vagas_do_dia(conexao: "redis.Redis", quantidade: int = 1) -> None:
     """Conta `quantidade` chamadas ao Modal no teto diario. Levanta
     LimiteExcedido se passou do teto (as vagas ja contadas nao sao devolvidas:
@@ -128,15 +142,12 @@ def processar_mt3(conexao: "redis.Redis", job_id: str, entradas: list, veio_da_s
             enviar_objeto(MINIO_BUCKET, midi_key, caminho_midi)
             midis.append({"stem": nome, "bucket": MINIO_BUCKET, "key": midi_key})
 
-        # O MT3 nao calcula BPM/tonalidade nem passa pelo filtro de validacao
-        # do transcriber padrao: os dois campos vao vazios (sao opcionais no Go).
-        publicar_concluido(job_id, midis=midis, metadados_musicais={}, resumo_validacao={})
+        # O MT3 nao passa pelo filtro de validacao do transcriber padrao: o
+        # resumo vai vazio (e opcional no Go).
+        publicar_concluido(
+            job_id, midis=midis, metadados_musicais=metadados_musicais(job_id, locais), resumo_validacao={},
+        )
         logger.info(f"[{job_id}] Transcrição MT3 concluída — " + ", ".join(m["key"] for m in midis))
-
-        # 3. Os stems intermediarios so saem depois do MIDI e do evento
-        # estarem publicados (mesma regra do transcriber padrao).
-        if veio_da_separacao:
-            remover_prefixo(MINIO_BUCKET, f"{job_id}/stems/")
 
     except Exception as exc:
         logger.exception(f"[{job_id}] Falha na transcrição MT3")
@@ -144,6 +155,15 @@ def processar_mt3(conexao: "redis.Redis", job_id: str, entradas: list, veio_da_s
         raise
     finally:
         shutil.rmtree(dir_job, ignore_errors=True)
+
+    # 3. Os stems intermediarios so saem depois do MIDI e do evento estarem
+    # publicados (mesma regra do transcriber padrao). Fora do try: uma falha na
+    # limpeza nao pode transformar sucesso em falha.
+    if veio_da_separacao:
+        try:
+            remover_prefixo(MINIO_BUCKET, f"{job_id}/stems/")
+        except Exception:
+            logger.exception(f"[{job_id}] Falha ao remover stems intermediários")
 
 
 def main() -> None:

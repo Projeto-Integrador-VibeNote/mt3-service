@@ -11,18 +11,12 @@ front ──modelo=mt3──▶ core-api ──▶ fila:mt3:jobs ──▶ mt3-s
                           └── fila:transcricao:eventos ◀──────┘   (MIDI vai para o MinIO: {job_id}/midi/multi.mid)
 ```
 
-O usuário escolhe, no front, entre dois modos do MT3:
-
-| | MT3 direto (padrão) | MT3 com separação (*Separar as faixas antes*) |
-|---|---|---|
-| separação de stems | **não** — recebe o áudio original | sim, no separator, como no modelo Padrão |
-| escolha do instrumento | não se aplica (preset `multi`) | sim: o preset diz quais faixas separar |
-| chamadas ao Modal | 1 | 1 **por stem** (`voz_piano` = 2) |
-| saída | 1 MIDI com todos os instrumentos (stem `multi`) | 1 MIDI por stem, sem somar (igual ao fluxo padrão) |
-
-No modo com separação o `core-api` publica o job de separação normalmente e o orquestrador, ao receber os
-stems, manda-os para `fila:mt3:jobs` (em vez de `fila:transcricao:jobs`). Em ambos os modos o BPM e a
-tonalidade não são calculados (campos vazios) e não há o filtro de validação do transcriber padrão.
+No Notefy este serviço é o **tier premium**: o `core-api` publica a separação normalmente e, ao receber
+os stems, manda o job para `fila:mt3:jobs` (em vez de `fila:transcricao:jobs`). Há uma chamada ao Modal
+**por stem** (`voz_piano` = 2) e sai um MIDI por stem. O BPM e a tonalidade são estimados aqui a partir do
+stem (a voz, se houver), com as mesmas funções do transcriber padrão (`app/features.py`); não há o filtro
+de validação do transcriber padrão. O worker ainda aceita um job com a mistura inteira (`audio_key`), mas o
+`core-api` não envia mais esse formato.
 
 ## Pastas
 

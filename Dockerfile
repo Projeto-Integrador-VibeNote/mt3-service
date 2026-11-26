@@ -9,7 +9,8 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    NUMBA_CACHE_DIR=/tmp/numba
 
 # libsndfile1: backend do soundfile (duracao do audio).
 RUN apt-get update && apt-get install --no-install-recommends -y libsndfile1 \

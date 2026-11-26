@@ -48,6 +48,7 @@ def ambiente(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "remover_prefixo", lambda bucket, prefixo: reg["removidos"].append(prefixo))
     monkeypatch.setattr(worker, "publicar_concluido", lambda job_id, **kw: reg["concluidos"].append((job_id, kw)))
     monkeypatch.setattr(worker, "publicar_falha", lambda job_id, erro: reg["falhas"].append((job_id, erro)))
+    monkeypatch.setattr(worker, "metadados_musicais", lambda job_id, locais: {"bpm": 120.0})
     monkeypatch.setattr(worker, "MT3_MAX_DURACAO_SEGUNDOS", 360)
     monkeypatch.setattr(worker, "MT3_MAX_JOBS_POR_DIA", 2)
     return reg
@@ -61,6 +62,7 @@ def test_job_ok_sobe_o_midi_e_publica_concluido(ambiente):
     ((job_id, kw),) = ambiente["concluidos"]
     assert job_id == "job1"
     assert kw["midis"] == [{"stem": "multi", "bucket": worker.MINIO_BUCKET, "key": "job1/midi/multi.mid"}]
+    assert kw["metadados_musicais"] == {"bpm": 120.0}
     assert ambiente["falhas"] == []
 
 
@@ -154,3 +156,15 @@ def test_teto_diario_conta_um_por_stem(ambiente):
         worker.processar_mt3(RedisFalso(), "j", entradas, veio_da_separacao=True)
 
     assert ambiente["modal"] == 0
+
+
+def test_falha_na_limpeza_nao_vira_falha_do_job(ambiente, monkeypatch):
+    def quebra(*_):
+        raise RuntimeError("minio fora do ar")
+
+    monkeypatch.setattr(worker, "remover_prefixo", quebra)
+
+    worker.processar_mt3(RedisFalso(), "job5", [("Piano", "b", "job5/stems/piano.wav")], True)
+
+    assert len(ambiente["concluidos"]) == 1
+    assert ambiente["falhas"] == []

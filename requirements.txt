@@ -6,3 +6,6 @@ minio
 python-dotenv
 # duracao do audio antes de acordar a GPU (libsndfile le mp3 e wav)
 soundfile
+# BPM e tonalidade do stem (mesmas versoes do transcriber)
+librosa==0.11.0
+numpy<2
